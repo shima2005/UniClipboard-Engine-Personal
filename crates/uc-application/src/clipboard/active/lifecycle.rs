@@ -41,6 +41,15 @@ impl ActiveClipboardFacade {
             "inbound"
         });
 
+        if self.inbound_uc.has_history_inventory() {
+            let history = Arc::clone(&self.inbound_uc);
+            let history_cancel = cancel.child_token();
+            workers.spawn(async move {
+                history.run_history_inventory(history_cancel).await;
+                "personal_history_inventory"
+            });
+        }
+
         let resync = self.peer_online_resync_worker();
         let resync_cancel = cancel.child_token();
         workers.spawn(async move {
