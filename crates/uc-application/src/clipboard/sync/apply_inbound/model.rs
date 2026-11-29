@@ -10,6 +10,8 @@ pub enum InboundActivationOwner {
     Inbound,
     /// 调用流程在落地后登记并传播激活。
     Caller,
+    /// 历史补全：只持久化内容，不激活系统剪贴板。
+    HistoryOnly,
 }
 
 /// 完整入站动作的调用输入；不依赖 facade 类型。
