@@ -379,6 +379,9 @@ impl ClipboardAssembly {
         blob_publisher: Arc<BlobTransferFacade>,
     ) -> Arc<dyn ActivePullPreparationPort> {
         build_active_clipboard_pull_preparation(ActiveClipboardPullServeFacadeDeps {
+            history_list: Arc::clone(&self.deps.clipboard.entry_ports.list),
+            history_identity: Arc::clone(&self.deps.clipboard.entry_ports.get_snapshot_hash),
+            history_members: Arc::clone(&self.deps.device.member_repo),
             entry_lookup: Arc::clone(&self.deps.clipboard.entry_ports.find_by_snapshot_hash),
             settings: Arc::clone(&self.deps.settings),
             transfer_cipher: Arc::clone(&self.deps.security.transfer_cipher),
