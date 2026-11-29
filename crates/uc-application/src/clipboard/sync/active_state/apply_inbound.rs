@@ -45,6 +45,9 @@ use uc_core::ports::clipboard::{
 };
 use uc_core::ports::{ClockPort, PeerAddressRepositoryPort, PeerReachabilityPort, SettingsPort};
 use uc_core::SnapshotHash;
+use uc_core::ports::security::TransferCipherPort;
+use uc_core::ports::peer_reachability::ReachabilityState;
+use crate::clipboard::active::history_inventory::{decode_page, PREFIX, MAX_PAGE_BYTES};
 use uc_observability_contract::{
     error_source::io_error_kind, log_fields::log_id, uc_debug, uc_info, uc_warn,
 };
@@ -167,6 +170,7 @@ pub(crate) struct ApplyInboundActiveClipboardStateUseCase {
     /// `None` keeps the prior "any hash match converges" behavior.
     availability: Option<Arc<dyn CheckEntryAvailabilityPort>>,
     history_settings: Option<Arc<dyn SettingsPort>>,
+    history_cipher: Option<Arc<dyn TransferCipherPort>>,
     /// Domain event sender: fires after a successful register advance so
     /// external subscribers can react (e.g. resurface the entry in history).
     converged_tx: broadcast::Sender<ActiveClipboardConvergedEvent>,
@@ -211,6 +215,7 @@ impl ApplyInboundActiveClipboardStateUseCase {
             pulled_content_store: None,
             availability: None,
             history_settings: None,
+            history_cipher: None,
             converged_tx,
         }
     }
@@ -230,6 +235,89 @@ impl ApplyInboundActiveClipboardStateUseCase {
     pub(crate) fn with_history_recovery(mut self, settings: Arc<dyn SettingsPort>) -> Self {
         self.history_settings = Some(settings);
         self
+    }
+
+    pub(crate) fn with_history_inventory_cipher(mut self, cipher: Arc<dyn TransferCipherPort>) -> Self {
+        self.history_cipher = Some(cipher);
+        self
+    }
+
+    pub(crate) fn has_history_inventory(&self) -> bool {
+        self.history_settings.is_some() && self.history_cipher.is_some()
+            && self.pull_client.is_some() && self.pulled_content_store.is_some()
+    }
+
+    // 单个后台任务按页处理已在线设备；不阻塞正常剪贴板接收循环。
+    pub(crate) async fn run_history_inventory(self: Arc<Self>, cancel: CancellationToken) {
+        let mut offsets = std::collections::HashMap::<DeviceId, usize>::new();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            if !self.history_enabled().await || !self.is_unlocked.is_unlocked(&Self::space_id()).await {
+                continue;
+            }
+            let Ok(scope) = self.peer_scope.snapshot().await else { continue; };
+            if !scope.local_member_active { continue; }
+            offsets.retain(|peer, _| scope.usable_peer_device_ids.contains(peer));
+            for peer in &scope.usable_peer_device_ids {
+                if cancel.is_cancelled() { return; }
+                if self.peer_reachability.current_state(peer).await != ReachabilityState::Online {
+                    offsets.remove(peer);
+                    continue;
+                }
+                let offset = offsets.get(peer).copied().unwrap_or(0);
+                if let Some(next) = self.recover_history_page(peer, offset, &cancel).await {
+                    offsets.insert(peer.clone(), next);
+                }
+            }
+        }
+    }
+
+    // None 表示本页未完成；下一轮重试。Some(0) 表示到达目录末尾。
+    async fn recover_history_page(&self, peer: &DeviceId, offset: usize, cancel: &CancellationToken) -> Option<usize> {
+        if cancel.is_cancelled() || !self.history_enabled().await
+            || !self.is_unlocked.is_unlocked(&Self::space_id()).await
+            || self.receive_gate.authorize(peer).await.is_none()
+        {
+            return None;
+        }
+        let client = self.pull_client.as_ref()?;
+        let store = self.pulled_content_store.as_ref()?;
+        let cipher = self.history_cipher.as_ref()?;
+        let encrypted = client.pull(peer, &format!("{PREFIX}list:{offset}")).await.ok()?;
+        if encrypted.len() > MAX_PAGE_BYTES * 2 { return None; }
+        let bytes = cipher.decrypt(&encrypted).await.ok()?;
+        let page = decode_page(&bytes, offset)?;
+        for item in page.items {
+            if cancel.is_cancelled() || !self.history_enabled().await
+                || !self.is_unlocked.is_unlocked(&Self::space_id()).await
+                || self.receive_gate.authorize(peer).await.is_none()
+            {
+                return None;
+            }
+            match self.entry_lookup.find_entry_id_by_snapshot_hash(&item.content_id).await {
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+            let Ok(envelope) = client.pull(peer, &format!("{PREFIX}item:{}", item.content_id)).await else { continue; };
+            if cancel.is_cancelled() || !self.history_enabled().await
+                || !self.is_unlocked.is_unlocked(&Self::space_id()).await
+            {
+                return None;
+            }
+            let permit = self.receive_gate.authorize(peer).await?;
+            let source_entry = EntryId::from(item.entry_id);
+            if let Err(_error) = store.store_history(peer, &item.content_id, &source_entry, envelope, &permit).await {
+                uc_warn!(error_kind = "history_inventory_store", "historical inventory item did not complete");
+            }
+        }
+        Some(page.next_offset.unwrap_or(0))
     }
 
     async fn history_enabled(&self) -> bool {
@@ -440,7 +528,7 @@ impl ApplyInboundActiveClipboardStateUseCase {
         let (Some(client), Some(store)) = (&self.pull_client, &self.pulled_content_store) else {
             return;
         };
-        let Ok(envelope) = client.pull(peer, &incoming.snapshot_hash).await else {
+        let Ok(envelope) = client.pull(peer, &format!("{PREFIX}item:{}", incoming.snapshot_hash)).await else {
             return;
         };
         if !self.history_enabled().await || !self.is_unlocked.is_unlocked(&Self::space_id()).await {
