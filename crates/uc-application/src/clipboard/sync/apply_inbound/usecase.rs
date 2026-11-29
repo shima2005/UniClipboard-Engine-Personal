@@ -100,7 +100,7 @@ fn historical_text_identity(
         }
     }
     let hash = SnapshotHash::parse(claimed_hash)?;
-    (snapshot.snapshot_hash() == hash).then_some(hash)
+    (hash.to_string() == claimed_hash && snapshot.snapshot_hash() == hash).then_some(hash)
 }
 
 mod owned;
