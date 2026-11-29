@@ -55,4 +55,14 @@ pub trait ActivePullPreparationPort: Send + Sync {
         snapshot_hash: &str,
         stop: &ActivePullPreparationStop,
     ) -> Result<Vec<u8>, ActivePullPreparationError>;
+
+    // 已认证连接的对端身份；旧实现保持普通拉取语义。
+    async fn prepare_for_peer(
+        &self,
+        _peer: &uc_core::ids::DeviceId,
+        request: &str,
+        stop: &ActivePullPreparationStop,
+    ) -> Result<Vec<u8>, ActivePullPreparationError> {
+        self.prepare(request, stop).await
+    }
 }
