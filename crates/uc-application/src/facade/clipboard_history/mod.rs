@@ -153,7 +153,7 @@ impl ClipboardHistoryFacade {
             delete: _,
             delete_with_receive_state: entry_delete_with_receive_state,
             find_by_snapshot_hash: _entry_find,
-            get_snapshot_hash: _entry_snapshot_hash,
+            get_snapshot_hash: entry_snapshot_hash,
             availability: _entry_availability,
             replace_content: _entry_replace,
         } = entry_ports;
@@ -179,6 +179,7 @@ impl ClipboardHistoryFacade {
 
         let list_uc = ListClipboardEntryProjectionsUseCase::new(
             entry_list.clone(),
+            entry_snapshot_hash,
             selection_repo.clone(),
             rep_get.clone(),
             file_transfer_repo,
@@ -533,6 +534,7 @@ fn projection_to_view(entry: EntryProjectionDto) -> EntryProjectionView {
         .map(|urls| urls.iter().filter_map(|url| extract_domain(url)).collect());
     EntryProjectionView {
         id: entry.id,
+        content_id: entry.content_id,
         preview: entry.preview,
         has_detail: entry.has_detail,
         size_bytes: entry.size_bytes,
