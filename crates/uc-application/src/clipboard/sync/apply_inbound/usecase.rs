@@ -67,6 +67,41 @@ use crate::transfer::receive::materialization::{
 };
 
 const RECENT_INBOUND_MAX_RECORDS: u64 = 128;
+const HISTORY_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const HISTORY_MAX_TEXT_BYTES: usize = 1024 * 1024;
+
+// 历史补全第一阶段只接受可独立验证的内联纯文本。
+fn historical_text_identity(
+    snapshot: &SystemClipboardSnapshot,
+    claimed_hash: &str,
+    now_ms: i64,
+) -> Option<SnapshotHash> {
+    if snapshot.ts_ms <= 0 || snapshot.ts_ms > now_ms
+        || snapshot.ts_ms < now_ms.saturating_sub(HISTORY_MAX_AGE_MS)
+        || snapshot.representations.is_empty()
+        || !snapshot.file_content_digests.is_empty()
+        || snapshot.file_set_v1_component.is_some()
+    {
+        return None;
+    }
+    let mut total = 0usize;
+    for rep in &snapshot.representations {
+        if !rep.mime.as_ref().is_some_and(|mime| mime.is_text_plain()) {
+            return None;
+        }
+        let bytes = rep.inline_bytes()?;
+        let text = std::str::from_utf8(bytes).ok()?.trim();
+        if text.is_empty() || ((4..=8).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        total = total.checked_add(bytes.len())?;
+        if total > HISTORY_MAX_TEXT_BYTES {
+            return None;
+        }
+    }
+    let hash = SnapshotHash::parse(claimed_hash)?;
+    (snapshot.snapshot_hash() == hash).then_some(hash)
+}
 
 mod owned;
 mod persistence_settlement;
@@ -500,7 +535,7 @@ impl ApplyInboundClipboardUseCase {
         activated_at_ms: i64,
         owner: InboundActivationOwner,
     ) {
-        if owner == InboundActivationOwner::Caller {
+        if owner != InboundActivationOwner::Inbound {
             return;
         }
         let Some((register, mobile_consumability)) = self.active_registration() else {
@@ -1091,6 +1126,49 @@ impl ApplyInboundClipboardUseCase {
                 }
             }
         };
+
+        if input.activation_owner == InboundActivationOwner::HistoryOnly {
+            if !matches!(&self.mode, InboundApplyMode::StoreOnlyPull)
+                || provisional.is_some() || retry.is_some()
+                || !blob_refs.is_empty() || file_set_manifest.is_some()
+            {
+                return Err(ApplyInboundError::Internal(anyhow!("unsupported history-only receive")));
+            }
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| ApplyInboundError::Internal(error.into()))?
+                .as_millis() as i64;
+            let Some(identity) = historical_text_identity(&snapshot, &input.snapshot_hash, now_ms) else {
+                return Ok(ApplyOutcome::DecodeFailed { reason: "history item rejected by retention or identity policy".into() });
+            };
+            let _identity_guard = tokio::select! {
+                biased;
+                _ = work.stopped() => return Err(ApplyInboundError::Stopped),
+                guard = self.coordinator.lock(&input.snapshot_hash) => guard,
+            };
+            let existing = self.entry_repo.find_entry_id_by_snapshot_hash(&input.snapshot_hash)
+                .await
+                .map_err(|error| ApplyInboundError::DedupQuery(error.into()))?;
+            if let Some(existing_entry_id) = existing {
+                return Ok(ApplyOutcome::DuplicateSkipped {
+                    snapshot_hash: input.snapshot_hash, existing_entry_id,
+                });
+            }
+            let id = EntryId::new();
+            let entry_id = self.capture.capture_history_with_identity(
+                id, input.from_device, snapshot.clone(), identity,
+            ).await.map_err(ApplyInboundError::Capture)?
+                .ok_or_else(|| ApplyInboundError::Internal(anyhow!("history capture returned no entry")))?;
+            drop(_identity_guard);
+            self.index_for_search(&entry_id, Arc::new(snapshot)).await;
+            self.emit_host_event(HostEvent::Clipboard(ClipboardHostEvent::NewContent {
+                entry_id: entry_id.as_ref().to_string(),
+                attempt_id: None,
+                preview: "New history content".to_string(),
+                origin: ClipboardOriginKind::Remote,
+            }));
+            return Ok(ApplyOutcome::Applied { entry_id });
+        }
 
         uc_info!(
             blob_ref_count = blob_refs.len(),
@@ -2132,5 +2210,42 @@ impl ApplyInboundClipboardUseCase {
             );
         }
         Ok(ApplyOutcome::Applied { entry_id })
+    }
+}
+
+#[cfg(test)]
+mod personal_history_tests {
+    use super::*;
+    use uc_core::ids::{FormatId, RepresentationId};
+    use uc_core::{MimeType, ObservedClipboardRepresentation};
+
+    fn text(ts_ms: i64, body: &str) -> SystemClipboardSnapshot {
+        SystemClipboardSnapshot {
+            ts_ms,
+            representations: vec![ObservedClipboardRepresentation::new(
+                RepresentationId::new(), FormatId::from("text"),
+                Some(MimeType("text/plain".to_string())), body.as_bytes().to_vec(),
+            )],
+            file_content_digests: Vec::new(),
+            file_set_v1_component: None,
+        }
+    }
+
+    #[test]
+    fn historical_text_checks_original_time_and_identity() {
+        let now = 1_700_000_000_000;
+        let mut item = text(now - HISTORY_MAX_AGE_MS, "sample text");
+        let hash = item.snapshot_hash().to_string();
+        assert!(historical_text_identity(&item, &hash, now).is_some());
+        item.ts_ms -= 1;
+        assert!(historical_text_identity(&item, &hash, now).is_none());
+        item.ts_ms = now + 1;
+        assert!(historical_text_identity(&item, &hash, now).is_none());
+        item.ts_ms = now;
+        assert!(historical_text_identity(&item, "invalid", now).is_none());
+        let other = text(now, "different").snapshot_hash().to_string();
+        assert!(historical_text_identity(&item, &other, now).is_none());
+        let otp = text(now, "123456");
+        assert!(historical_text_identity(&otp, &otp.snapshot_hash().to_string(), now).is_none());
     }
 }
