@@ -88,6 +88,8 @@ pub struct CaptureOutcome {
 pub enum CommitMode {
     /// Persist as a brand-new entry under the resolved `entry_id`.
     Create,
+    /// 使用原始采集时间创建历史记录，不延长保留期。
+    CreateHistorical,
     /// Replace the content of the existing entry identified by the resolved
     /// `entry_id` in place — reusing its identity and sticky state. Used by the
     /// inbound upgrade path when a completed delivery supersedes a partial entry
@@ -341,6 +343,12 @@ impl CaptureClipboardUseCase {
         commit_context: Option<CaptureCommitContext>,
     ) -> Result<Option<CaptureOutcome>> {
         {
+            if commit_mode == CommitMode::CreateHistorical
+                && (!matches!(origin, ClipboardChangeOrigin::RemotePush { from_device: Some(_) })
+                    || commit_context.is_some() || preset_entry_id.is_none())
+            {
+                anyhow::bail!("invalid history-only capture");
+            }
             if origin == ClipboardChangeOrigin::LocalRestore {
                 uc_info!(
                     origin = log_vocab_debug(&origin),
@@ -572,7 +580,7 @@ impl CaptureClipboardUseCase {
             // Create commits the event as a standalone insert here; Replace
             // defers the event insert into the transactional entry-replace below
             // so the old event/reps and the new ones swap atomically.
-            if commit_mode == CommitMode::Create && commit_context.is_none() {
+            if matches!(commit_mode, CommitMode::Create | CommitMode::CreateHistorical) && commit_context.is_none() {
                 async {
                     self.event_writer
                         .insert_event(&new_event, &normalized_reps)
@@ -695,6 +703,7 @@ impl CaptureClipboardUseCase {
                                 selection: new_selection,
                             }
                         }
+                        CommitMode::CreateHistorical => anyhow::bail!("history-only capture cannot settle a transfer"),
                         CommitMode::Replace => InboundReceiveRecord::Replace {
                             entry_id: entry_id.clone(),
                             new_event,
@@ -762,11 +771,12 @@ impl CaptureClipboardUseCase {
                 }
 
                 match commit_mode {
-                    CommitMode::Create => {
+                    CommitMode::Create | CommitMode::CreateHistorical => {
+                        let entry_time = if commit_mode == CommitMode::CreateHistorical { captured_at_ms } else { now_ms };
                         let new_entry = ClipboardEntry::new(
                             entry_id.clone(),
                             event_id.clone(),
-                            now_ms,
+                            entry_time,
                             total_size,
                         )
                         .with_content_category(content_category);
