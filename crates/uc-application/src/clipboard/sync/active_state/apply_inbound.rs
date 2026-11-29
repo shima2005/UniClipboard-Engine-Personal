@@ -1590,6 +1590,69 @@ mod tests {
         }
     }
 
+    struct HistoryPageClient {
+        calls: Mutex<Vec<String>>,
+        page: Vec<u8>,
+    }
+    #[async_trait]
+    impl ActiveClipboardPullClientPort for HistoryPageClient {
+        async fn pull(&self, _peer: &DeviceId, request: &str) -> Result<Vec<u8>, ActiveClipboardPullClientError> {
+            self.calls.lock().unwrap().push(request.to_owned());
+            if request == format!("{PREFIX}list:0") {
+                Ok(self.page.clone())
+            } else {
+                Ok(b"fixture envelope".to_vec())
+            }
+        }
+    }
+    struct HistoryCipher;
+    #[async_trait]
+    impl TransferCipherPort for HistoryCipher {
+        async fn encrypt(&self, bytes: &[u8]) -> Result<Vec<u8>, uc_core::ports::security::TransferCipherError> {
+            Ok(bytes.to_vec())
+        }
+        async fn decrypt(&self, bytes: &[u8]) -> Result<Vec<u8>, uc_core::ports::security::TransferCipherError> {
+            Ok(bytes.to_vec())
+        }
+    }
+    struct HistoryLookup(String);
+    #[async_trait]
+    impl FindEntryIdBySnapshotHashPort for HistoryLookup {
+        async fn find_entry_id_by_snapshot_hash(&self, hash: &str) -> Result<Option<EntryId>, ClipboardRepositoryError> {
+            Ok((hash == self.0).then(EntryId::new))
+        }
+    }
+
+    #[tokio::test]
+    async fn inventory_pulls_only_missing_identity_and_never_activates() {
+        let known = format!("blake3v1:{}", "a".repeat(64));
+        let missing = format!("blake3v1:{}", "b".repeat(64));
+        let page = serde_json::json!({
+            "version":1, "offset":0, "next_offset":16,
+            "items":[{"content_id":known.clone(),"entry_id":"known"},
+                     {"content_id":missing.clone(),"entry_id":"missing"}]
+        });
+        let client = Arc::new(HistoryPageClient {
+            calls: Mutex::new(Vec::new()), page: serde_json::to_vec(&page).unwrap(),
+        });
+        let store = Arc::new(HistoryStoreSpy(AtomicUsize::new(0)));
+        let mut h = pull_harness(Some(client.clone()), Some(store.clone()), EntryId::new());
+        h.uc.entry_lookup = Arc::new(HistoryLookup(known));
+        h.uc = h.uc.with_history_recovery(Arc::new(HistorySettings(true)))
+            .with_history_inventory_cipher(Arc::new(HistoryCipher));
+        let cancel = CancellationToken::new();
+        let peer = DeviceId::new("peer-p");
+        assert_eq!(h.uc.recover_history_page(&peer, 0, &cancel).await, Some(16));
+        assert_eq!(*client.calls.lock().unwrap(), vec![
+            format!("{PREFIX}list:0"), format!("{PREFIX}item:{missing}")
+        ]);
+        assert_eq!(store.0.load(Ordering::SeqCst), 1);
+        assert_inert(&h);
+        cancel.cancel();
+        assert_eq!(h.uc.recover_history_page(&peer, 0, &cancel).await, None);
+        assert_eq!(client.calls.lock().unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn observed_stale_history_uses_only_store_path_and_respects_pause() {
         let pull = PullClientSpy::new(Ok(b"test envelope".to_vec()));
