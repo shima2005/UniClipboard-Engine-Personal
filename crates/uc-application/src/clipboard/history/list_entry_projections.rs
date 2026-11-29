@@ -8,7 +8,7 @@ use uc_core::clipboard::{
     ClipboardEntryContentCategory, MimeType, PayloadAvailability, PersistedClipboardRepresentation,
 };
 use uc_core::ports::clipboard::{
-    EntryFileSetRepositoryPort, GetRepresentationPort, ListClipboardEntriesPort,
+    EntryFileSetRepositoryPort, GetEntrySnapshotHashPort, GetRepresentationPort, ListClipboardEntriesPort,
 };
 use uc_core::ports::{ClipboardSelectionRepositoryPort, GetEntryTransferSummaryPort};
 use uc_core::search::document::ContentType;
@@ -24,6 +24,7 @@ use crate::search::tagging::evaluate_builtin_content_tags;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EntryProjectionDto {
     pub(crate) id: String,
+    pub(crate) content_id: Option<String>,
     pub(crate) preview: String,
     pub(crate) has_detail: bool,
     pub(crate) size_bytes: i64,
@@ -66,6 +67,7 @@ pub(crate) enum ListProjectionsError {
 
 pub(crate) struct ListClipboardEntryProjectionsUseCase {
     entry_repo: Arc<dyn ListClipboardEntriesPort>,
+    identity_repo: Arc<dyn GetEntrySnapshotHashPort>,
     selection_repo: Arc<dyn ClipboardSelectionRepositoryPort>,
     representation_repo: Arc<dyn GetRepresentationPort>,
     file_transfer_repo: Arc<dyn GetEntryTransferSummaryPort>,
@@ -234,6 +236,7 @@ fn content_tags_for_projection(
 impl ListClipboardEntryProjectionsUseCase {
     pub(crate) fn new(
         entry_repo: Arc<dyn ListClipboardEntriesPort>,
+        identity_repo: Arc<dyn GetEntrySnapshotHashPort>,
         selection_repo: Arc<dyn ClipboardSelectionRepositoryPort>,
         representation_repo: Arc<dyn GetRepresentationPort>,
         file_transfer_repo: Arc<dyn GetEntryTransferSummaryPort>,
@@ -241,6 +244,7 @@ impl ListClipboardEntryProjectionsUseCase {
     ) -> Self {
         Self {
             entry_repo,
+            identity_repo,
             selection_repo,
             representation_repo,
             file_transfer_repo,
@@ -455,8 +459,12 @@ impl ListClipboardEntryProjectionsUseCase {
                 false
             };
 
+            let content_id = self.identity_repo.get_entry_snapshot_hash(&entry.entry_id)
+                .await
+                .map_err(|e| ListProjectionsError::RepositoryError(anyhow::Error::from(e)))?;
             projections.push(EntryProjectionDto {
                 id: entry_id_str,
+                content_id,
                 preview,
                 has_detail,
                 size_bytes: representation.size_bytes,
@@ -559,6 +567,24 @@ mod tests {
                 offset: usize,
             ) -> Result<Vec<ClipboardEntry>, ClipboardRepositoryError>;
         }
+    }
+
+    mockall::mock! {
+        SnapshotIdentityRepo {}
+        #[async_trait]
+        impl GetEntrySnapshotHashPort for SnapshotIdentityRepo {
+            async fn get_entry_snapshot_hash(
+                &self,
+                entry_id: &EntryId,
+            ) -> Result<Option<String>, ClipboardRepositoryError>;
+        }
+    }
+
+    fn identity_repo() -> MockSnapshotIdentityRepo {
+        let mut repo = MockSnapshotIdentityRepo::new();
+        repo.expect_get_entry_snapshot_hash().times(1)
+            .return_once(|_| Ok(Some(format!("blake3v1:{}", "a".repeat(64)))));
+        repo
     }
 
     mockall::mock! {
@@ -776,6 +802,7 @@ mod tests {
 
         let usecase = ListClipboardEntryProjectionsUseCase::new(
             Arc::new(entry_repo),
+            Arc::new(identity_repo()),
             Arc::new(selection_repo),
             Arc::new(representation_repo),
             Arc::new(transfer_repo),
@@ -785,6 +812,7 @@ mod tests {
         let projections = usecase.execute(10, 0).await.expect("projection succeeds");
 
         assert_eq!(projections.len(), 1);
+        assert_eq!(projections[0].content_id, Some(format!("blake3v1:{}", "a".repeat(64))));
         assert_eq!(projections[0].preview, uri);
         assert_eq!(projections[0].file_sizes, Some(vec![5]));
         assert!(!projections[0].is_directory);
@@ -874,6 +902,7 @@ mod tests {
 
         let usecase = ListClipboardEntryProjectionsUseCase::new(
             Arc::new(entry_repo),
+            Arc::new(identity_repo()),
             Arc::new(selection_repo),
             Arc::new(representation_repo),
             Arc::new(transfer_repo),
