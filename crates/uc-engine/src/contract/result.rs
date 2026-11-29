@@ -83,6 +83,8 @@ impl fmt::Debug for EntrySummary {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntrySummary {
     pub entry_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
     pub preview: String,
     pub has_detail: bool,
     pub size_bytes: i64,
