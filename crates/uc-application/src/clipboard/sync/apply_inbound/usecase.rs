@@ -71,7 +71,7 @@ const HISTORY_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const HISTORY_MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 // 历史补全第一阶段只接受可独立验证的内联纯文本。
-fn historical_text_identity(
+pub(crate) fn historical_text_identity(
     snapshot: &SystemClipboardSnapshot,
     claimed_hash: &str,
     now_ms: i64,
@@ -92,6 +92,16 @@ fn historical_text_identity(
         let bytes = rep.inline_bytes()?;
         let text = std::str::from_utf8(bytes).ok()?.trim();
         if text.is_empty() || ((4..=8).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("private key-----")
+            || ["password", "passwd", "api_key", "api key", "access_token", "secret", "パスワード", "otp", "verification code", "認証コード", "確認コード"]
+                .iter().any(|key| lower.lines().any(|line| line.split_once([':', '=', '：']).is_some_and(|(k,v)| k.trim() == *key && !v.trim().is_empty())))
+            || text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+                .any(|word| ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-"]
+                    .iter().any(|prefix| word.starts_with(*prefix) && word.len() >= prefix.len() + 20))
+        {
             return None;
         }
         total = total.checked_add(bytes.len())?;
