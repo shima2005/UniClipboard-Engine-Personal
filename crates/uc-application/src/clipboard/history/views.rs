@@ -13,6 +13,7 @@ pub struct ClipboardListInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryProjectionView {
     pub id: String,
+    pub content_id: Option<String>,
     pub preview: String,
     pub has_detail: bool,
     pub size_bytes: i64,
