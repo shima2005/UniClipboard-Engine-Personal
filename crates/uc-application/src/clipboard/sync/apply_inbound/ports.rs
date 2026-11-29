@@ -66,6 +66,17 @@ pub trait InboundCapture: Send + Sync {
         self.capture(preset_entry_id, from_device, snapshot).await
     }
 
+    /// 仅保存已验证的历史快照，不触发剪贴板激活或更新时间。
+    async fn capture_history_with_identity(
+        &self,
+        _entry_id: EntryId,
+        _from_device: DeviceId,
+        _snapshot: SystemClipboardSnapshot,
+        _authoritative_hash: SnapshotHash,
+    ) -> Result<Option<EntryId>> {
+        anyhow::bail!("history-only capture is not wired")
+    }
+
     /// Replace the content behind the existing entry `entry_id` in place with
     /// `snapshot`, under `authoritative_hash` (the sender's wire identity). Used
     /// by the inbound upgrade path when a completed delivery supersedes a
@@ -165,6 +176,24 @@ impl InboundCapture for CaptureClipboardUseCase {
         .await
         // RemotePush never takes the local dedup branch, so the outcome is
         // always a fresh entry; the inbound contract only needs its id.
+        .map(|outcome| outcome.map(|o| o.entry_id))
+    }
+
+    async fn capture_history_with_identity(
+        &self,
+        entry_id: EntryId,
+        from_device: DeviceId,
+        snapshot: SystemClipboardSnapshot,
+        authoritative_hash: SnapshotHash,
+    ) -> Result<Option<EntryId>> {
+        self.execute_with_origin(
+            snapshot,
+            ClipboardChangeOrigin::RemotePush { from_device: Some(from_device) },
+            Some(entry_id),
+            Some(authoritative_hash),
+            CommitMode::CreateHistorical,
+        )
+        .await
         .map(|outcome| outcome.map(|o| o.entry_id))
     }
 
