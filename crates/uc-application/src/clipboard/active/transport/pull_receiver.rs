@@ -62,10 +62,11 @@ impl ActivePullReceiverPort for ActivePullReceiver {
             } else {
                 let quota = stream.hold_for_work();
                 let preparation = self.prepare.clone();
+                let peer = connection.peer();
                 let work_stop = stop.clone();
                 let work = Box::pin(async move {
                     let _quota = quota;
-                    preparation.prepare(&hash, &work_stop).await
+                    preparation.prepare_for_peer(&peer, &hash, &work_stop).await
                 });
                 let result = tokio::select! {
                     biased;
