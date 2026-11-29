@@ -43,7 +43,8 @@ use uc_core::ports::clipboard::{
     ActiveClipboardReceiverPort, AdvanceActiveClipboardPort, CheckEntryAvailabilityPort,
     FindEntryIdBySnapshotHashPort, InboundActiveClipboardState, LoadActiveClipboardPort,
 };
-use uc_core::ports::{ClockPort, PeerAddressRepositoryPort, PeerReachabilityPort};
+use uc_core::ports::{ClockPort, PeerAddressRepositoryPort, PeerReachabilityPort, SettingsPort};
+use uc_core::SnapshotHash;
 use uc_observability_contract::{
     error_source::io_error_kind, log_fields::log_id, uc_debug, uc_info, uc_warn,
 };
@@ -120,6 +121,17 @@ pub(crate) trait InboundPulledContentStore: Send + Sync {
         transfer_envelope: Vec<u8>,
         receive_permit: &MemberReceivePermit,
     ) -> Result<InboundPulledContentStoreOutcome, InboundPulledContentStoreError>;
+
+    async fn store_history(
+        &self,
+        _from_device: &DeviceId,
+        _snapshot_hash: &str,
+        _source_entry: &EntryId,
+        _transfer_envelope: Vec<u8>,
+        _receive_permit: &MemberReceivePermit,
+    ) -> Result<InboundPulledContentStoreOutcome, InboundPulledContentStoreError> {
+        Ok(InboundPulledContentStoreOutcome::RejectedByReceivePolicy)
+    }
 }
 
 /// Drives one device's inbound active-clipboard state toward convergence.
@@ -154,6 +166,7 @@ pub(crate) struct ApplyInboundActiveClipboardStateUseCase {
     /// `uniclip-missing://` placeholder is never written to the OS clipboard.
     /// `None` keeps the prior "any hash match converges" behavior.
     availability: Option<Arc<dyn CheckEntryAvailabilityPort>>,
+    history_settings: Option<Arc<dyn SettingsPort>>,
     /// Domain event sender: fires after a successful register advance so
     /// external subscribers can react (e.g. resurface the entry in history).
     converged_tx: broadcast::Sender<ActiveClipboardConvergedEvent>,
@@ -197,6 +210,7 @@ impl ApplyInboundActiveClipboardStateUseCase {
             pull_client: None,
             pulled_content_store: None,
             availability: None,
+            history_settings: None,
             converged_tx,
         }
     }
@@ -211,6 +225,16 @@ impl ApplyInboundActiveClipboardStateUseCase {
     ) -> Self {
         self.availability = Some(availability);
         self
+    }
+
+    pub(crate) fn with_history_recovery(mut self, settings: Arc<dyn SettingsPort>) -> Self {
+        self.history_settings = Some(settings);
+        self
+    }
+
+    async fn history_enabled(&self) -> bool {
+        let Some(settings) = &self.history_settings else { return false; };
+        settings.load().await.is_ok_and(|s| s.sync.sync_enabled && s.sync.auto_sync_enabled)
     }
 
     /// Subscribe to convergence events.
@@ -325,6 +349,8 @@ impl ApplyInboundActiveClipboardStateUseCase {
             }
             if !incoming.supersedes(current) {
                 uc_debug!("active state inbound ignored: stale under LWW order");
+                // 仅补全已观察到的历史，不改变活跃剪贴板状态。
+                self.recover_observed_history(&peer, &incoming).await;
                 return;
             }
         }
@@ -391,6 +417,42 @@ impl ApplyInboundActiveClipboardStateUseCase {
 
         self.converge_with_entry(&peer, &incoming, local_entry_id, &receive_permit)
             .await;
+    }
+
+    async fn recover_observed_history(&self, peer: &DeviceId, incoming: &ActiveClipboardState) {
+        if !self.history_enabled().await {
+            return;
+        }
+        let now = self.clock.now_ms();
+        if incoming.activated_at_ms <= 0 || incoming.activated_at_ms > now
+            || incoming.activated_at_ms < now.saturating_sub(7 * 24 * 60 * 60 * 1000)
+            || !SnapshotHash::parse(&incoming.snapshot_hash).is_some_and(|h| h.to_string() == incoming.snapshot_hash)
+        {
+            return;
+        }
+        if self.receive_gate.authorize(peer).await.is_none() {
+            return;
+        }
+        // 已保存的条目（包括部分条目）在本阶段不重传、不刷新时间。
+        if !matches!(self.entry_lookup.find_entry_id_by_snapshot_hash(&incoming.snapshot_hash).await, Ok(None)) {
+            return;
+        }
+        let (Some(client), Some(store)) = (&self.pull_client, &self.pulled_content_store) else {
+            return;
+        };
+        let Ok(envelope) = client.pull(peer, &incoming.snapshot_hash).await else {
+            return;
+        };
+        if !self.history_enabled().await || !self.is_unlocked.is_unlocked(&Self::space_id()).await {
+            return;
+        }
+        let Some(permit) = self.receive_gate.authorize(peer).await else { return; };
+        // 保存路径独立于 converge_with_entry / write_then_converge。
+        match store.store_history(peer, &incoming.snapshot_hash, &incoming.entry_id, envelope, &permit).await {
+            Ok(InboundPulledContentStoreOutcome::Stored(_)) => uc_debug!("historical clipboard content stored"),
+            Ok(InboundPulledContentStoreOutcome::RejectedByReceivePolicy) => {}
+            Err(_) => uc_warn!(error_kind = "history_store", "historical clipboard recovery did not complete"),
+        }
     }
 
     /// Whether `entry_id` is fully held locally. With no availability port
@@ -1408,6 +1470,55 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         false
+    }
+
+    struct HistorySettings(bool);
+    #[async_trait]
+    impl SettingsPort for HistorySettings {
+        async fn load(&self) -> anyhow::Result<uc_core::settings::model::Settings> {
+            let mut settings = uc_core::settings::model::Settings::default();
+            settings.sync.sync_enabled = self.0;
+            settings.sync.auto_sync_enabled = self.0;
+            Ok(settings)
+        }
+        async fn save(&self, _settings: &uc_core::settings::model::Settings) -> anyhow::Result<()> { Ok(()) }
+    }
+
+    struct HistoryStoreSpy(AtomicUsize);
+    #[async_trait]
+    impl InboundPulledContentStore for HistoryStoreSpy {
+        async fn store(
+            &self, _peer: &DeviceId, _hash: &str, _entry: &EntryId,
+            _envelope: Vec<u8>, _permit: &MemberReceivePermit,
+        ) -> Result<InboundPulledContentStoreOutcome, InboundPulledContentStoreError> {
+            panic!("history cannot invoke activating store")
+        }
+        async fn store_history(
+            &self, _peer: &DeviceId, _hash: &str, _entry: &EntryId,
+            _envelope: Vec<u8>, _permit: &MemberReceivePermit,
+        ) -> Result<InboundPulledContentStoreOutcome, InboundPulledContentStoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(InboundPulledContentStoreOutcome::Stored(EntryId::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn observed_stale_history_uses_only_store_path_and_respects_pause() {
+        let pull = PullClientSpy::new(Ok(b"test envelope".to_vec()));
+        let store = Arc::new(HistoryStoreSpy(AtomicUsize::new(0)));
+        let mut h = pull_harness(Some(pull.clone()), Some(store.clone()), EntryId::new());
+        h.uc.load_register = Arc::new(FixedRegister(Some(ActiveClipboardState::new(
+            format!("blake3v1:{}", "b".repeat(64)), EntryId::new(), 950, DeviceId::new("dev-x"),
+        ))));
+        h.uc = h.uc.with_history_recovery(Arc::new(HistorySettings(false)));
+        let hash = format!("blake3v1:{}", "a".repeat(64));
+        h.uc.handle_one(inbound(&hash, 900, "dev-x")).await;
+        assert_eq!(pull.calls.load(Ordering::SeqCst), 0);
+        h.uc = h.uc.with_history_recovery(Arc::new(HistorySettings(true)));
+        h.uc.handle_one(inbound(&hash, 900, "dev-x")).await;
+        assert_eq!(pull.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.0.load(Ordering::SeqCst), 1);
+        assert_inert(&h);
     }
 
     /// Pull subsystem unwired → the "content missing" branch logs + returns;
