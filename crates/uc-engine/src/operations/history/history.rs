@@ -115,6 +115,7 @@ pub async fn execute_clear_history(facade: &AppFacade) -> Result<OperationResult
 fn history_entry_summary(entry: EntryProjectionView) -> HistoryEntrySummary {
     HistoryEntrySummary {
         entry_id: entry.id,
+        content_id: entry.content_id,
         preview: entry.preview,
         has_detail: entry.has_detail,
         size_bytes: entry.size_bytes,
@@ -198,6 +199,7 @@ mod tests {
     fn history_summary_preserves_directory_flag() {
         let summary = history_entry_summary(EntryProjectionView {
             id: "entry-1".into(),
+            content_id: Some("private-identity".into()),
             preview: "directory".into(),
             has_detail: false,
             size_bytes: 0,
@@ -218,6 +220,8 @@ mod tests {
         });
 
         assert!(summary.is_directory);
+        assert_eq!(summary.content_id.as_deref(), Some("private-identity"));
+        assert!(!format!("{summary:?}").contains("private-identity"));
     }
 
     #[test]
