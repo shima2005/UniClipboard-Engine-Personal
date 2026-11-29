@@ -344,6 +344,7 @@ fn history_management_contract_preserves_results_without_debugging_user_content(
     let results = [
         uc_engine::OperationResult::HistoryEntries(vec![uc_engine::HistoryEntrySummary {
             entry_id: "entry-1".into(),
+            content_id: Some("private-content-identity".into()),
             preview: "private preview".into(),
             has_detail: true,
             size_bytes: 10,
