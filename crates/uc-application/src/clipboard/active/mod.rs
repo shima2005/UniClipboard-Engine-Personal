@@ -9,6 +9,7 @@
 
 use crate::clipboard::active::transport::ActivePullPreparationPort;
 mod current;
+mod history_inventory;
 mod lifecycle;
 mod reconcile;
 pub(crate) mod transport;
@@ -164,6 +165,9 @@ pub struct ActiveClipboardDeps {
 /// before the node spawns, whereas the facade (which owns the inbound loop) is
 /// assembled after.
 pub struct ActiveClipboardPullServeFacadeDeps {
+    pub history_list: Arc<dyn uc_core::ports::clipboard::ListClipboardEntriesPort>,
+    pub history_identity: Arc<dyn uc_core::ports::clipboard::GetEntrySnapshotHashPort>,
+    pub history_members: Arc<dyn MemberRepositoryPort>,
     pub entry_lookup: Arc<dyn FindEntryIdBySnapshotHashPort>,
     pub settings: Arc<dyn SettingsPort>,
     pub transfer_cipher: Arc<dyn TransferCipherPort>,
@@ -192,16 +196,26 @@ pub fn build_active_clipboard_pull_preparation(
 ) -> Arc<dyn ActivePullPreparationPort> {
     let reconstructor = deps.snapshot.into_reconstructor();
     let blob_publisher: Arc<dyn OutboundBlobPublishGateway> = deps.blob_publisher;
-    Arc::new(ActiveClipboardPullServeUseCase::new(
+    let ordinary = Arc::new(ActiveClipboardPullServeUseCase::new(
         ActiveClipboardPullServeDeps {
-            entry_lookup: deps.entry_lookup,
-            reconstructor,
-            settings: deps.settings,
+            entry_lookup: Arc::clone(&deps.entry_lookup),
+            reconstructor: reconstructor.clone(),
+            settings: Arc::clone(&deps.settings),
             blob_publisher,
             entry_file_set_repo: deps.entry_file_set_repo,
-            cipher: deps.transfer_cipher,
+            cipher: Arc::clone(&deps.transfer_cipher),
         },
-    ))
+    ));
+    Arc::new(history_inventory::HistoryPullPreparation {
+        ordinary,
+        list: deps.history_list,
+        identity: deps.history_identity,
+        lookup: deps.entry_lookup,
+        members: deps.history_members,
+        reconstructor,
+        settings: deps.settings,
+        cipher: deps.transfer_cipher,
+    })
 }
 
 /// Thin facade over the inbound active-clipboard state use case plus the
