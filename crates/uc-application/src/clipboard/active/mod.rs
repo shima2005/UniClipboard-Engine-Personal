@@ -277,6 +277,10 @@ impl ActiveClipboardFacade {
         if let Some(availability) = deps.availability {
             inbound_uc = inbound_uc.with_check_entry_availability(availability);
         }
+        // Explicit trial opt-in; normal clipboard convergence stays unchanged.
+        if std::env::var("UC_PERSONAL_HISTORY_RECOVERY").as_deref() == Ok("1") {
+            inbound_uc = inbound_uc.with_history_recovery(Arc::clone(&deps.settings));
+        }
         let inbound_uc = Arc::new(inbound_uc);
 
         Self {
@@ -393,6 +397,31 @@ impl InboundPulledContentStore for PulledContentStore {
         transfer_envelope: Vec<u8>,
         receive_permit: &crate::clipboard::sync::receive_gate::MemberReceivePermit,
     ) -> Result<InboundPulledContentStoreOutcome, InboundPulledContentStoreError> {
+        self.store_with_owner(from_device, snapshot_hash, source_entry, transfer_envelope, receive_permit, InboundActivationOwner::Inbound).await
+    }
+
+    async fn store_history(
+        &self,
+        from_device: &DeviceId,
+        snapshot_hash: &str,
+        source_entry: &EntryId,
+        transfer_envelope: Vec<u8>,
+        receive_permit: &crate::clipboard::sync::receive_gate::MemberReceivePermit,
+    ) -> Result<InboundPulledContentStoreOutcome, InboundPulledContentStoreError> {
+        self.store_with_owner(from_device, snapshot_hash, source_entry, transfer_envelope, receive_permit, InboundActivationOwner::HistoryOnly).await
+    }
+}
+
+impl PulledContentStore {
+    async fn store_with_owner(
+        &self,
+        from_device: &DeviceId,
+        snapshot_hash: &str,
+        source_entry: &EntryId,
+        transfer_envelope: Vec<u8>,
+        receive_permit: &crate::clipboard::sync::receive_gate::MemberReceivePermit,
+        activation_owner: InboundActivationOwner,
+    ) -> Result<InboundPulledContentStoreOutcome, InboundPulledContentStoreError> {
         // Decrypt first because categories are inside the encrypted V3
         // envelope. Decode and enforce the receive allowlist before invoking
         // the shared inbound apply path, which can persist entries and blobs.
@@ -428,7 +457,7 @@ impl InboundPulledContentStore for PulledContentStore {
                 // the intent never reaches the clipboard. `RemotePush` states
                 // the truth of where the content came from.
                 resurface_intent: ClipboardWriteIntent::RemotePush,
-                activation_owner: InboundActivationOwner::Inbound,
+                activation_owner,
             })
             .await
             .map_err(|err| InboundPulledContentStoreError::Store(anyhow::Error::from(err)))?;
