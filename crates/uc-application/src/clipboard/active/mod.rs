@@ -9,7 +9,7 @@
 
 use crate::clipboard::active::transport::ActivePullPreparationPort;
 mod current;
-mod history_inventory;
+pub(crate) mod history_inventory;
 mod lifecycle;
 mod reconcile;
 pub(crate) mod transport;
@@ -293,7 +293,8 @@ impl ActiveClipboardFacade {
         }
         // Explicit trial opt-in; normal clipboard convergence stays unchanged.
         if std::env::var("UC_PERSONAL_HISTORY_RECOVERY").as_deref() == Ok("1") {
-            inbound_uc = inbound_uc.with_history_recovery(Arc::clone(&deps.settings));
+            inbound_uc = inbound_uc.with_history_recovery(Arc::clone(&deps.settings))
+                .with_history_inventory_cipher(Arc::clone(&deps.transfer_cipher));
         }
         let inbound_uc = Arc::new(inbound_uc);
 
